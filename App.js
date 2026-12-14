@@ -15,13 +15,34 @@ import axios from "axios";
 import * as AuthSession from "expo-auth-session";
 import * as Location from "expo-location";
 import * as WebBrowser from "expo-web-browser";
-import { SPOTIFY_CLIENT_ID, SPOTIFY_CLIENT_SECRET, GOOGLE_MAPS_API_KEY } from "./env";
+import { SPOTIFY_CLIENT_ID, GOOGLE_MAPS_API_KEY } from "./env";
 
+// PKCE flow: no client secret ships inside the app bundle.
 const clientId = SPOTIFY_CLIENT_ID;
-const clientSecret = SPOTIFY_CLIENT_SECRET;
 const redirectUri = "myapp://redirect";
 
 const googleAPIkey = GOOGLE_MAPS_API_KEY;
+
+// Spotify retired /recommendations and /recommendations/available-genre-seeds
+// for apps without extended access (Nov 2024), so the genre list lives here
+// and tracks come from genre search plus the listener's own top tracks.
+const GENRES = [
+  "pop", "rock", "hip-hop", "r&b", "indie", "alternative", "country", "edm",
+  "house", "jazz", "soul", "funk", "classical", "metal", "punk", "folk",
+  "latin", "reggaeton", "k-pop", "afrobeats", "blues", "reggae", "lo-fi",
+  "disco", "singer-songwriter", "soundtrack",
+];
+
+const SPOTIFY_PAGE_SIZE = 10; // small pages work under every Spotify quota tier
+
+const shuffle = (items) => {
+  const a = [...items];
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
+};
 
 const discovery = {
   authorizationEndpoint: "https://accounts.spotify.com/authorize",
@@ -41,11 +62,11 @@ const App = () => {
     longitudeDelta: 0.0421,
   });
   const [isGenreModalOpen, setIsGenreModalOpen] = useState(false);
-  const [genres, setGenres] = useState([]);
   const [selectedGenres, setSelectedGenres] = useState([]);
   const [isHelpModalOpen, setIsHelpModalOpen] = useState(false);
-  const [enteredHours, setEnteredHours] = useState(0);
-  const [enteredMinutes, setEnteredMinutes] = useState(0);
+  const [enteredHours, setEnteredHours] = useState("");
+  const [enteredMinutes, setEnteredMinutes] = useState("");
+  const [isCreating, setIsCreating] = useState(false);
 
   const logoOpacity = useRef(new Animated.Value(0)).current;
   const nameOpacity = useRef(new Animated.Value(0)).current;
@@ -125,7 +146,7 @@ const App = () => {
         "playlist-modify-public",
       ],
       responseType: AuthSession.ResponseType.Code,
-      usePKCE: false,
+      usePKCE: true,
       extraParams: {
         show_dialog: true,
       },
@@ -134,27 +155,22 @@ const App = () => {
   );
 
   const getToken = async (code) => {
-    const payload = {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/x-www-form-urlencoded",
-      },
-      body: new URLSearchParams({
-        client_id: clientId,
-        client_secret: clientSecret,
-        grant_type: "authorization_code",
-        code,
-        redirect_uri: redirectUri,
-      }).toString(),
-    };
-
-    const response = await fetch(discovery.tokenEndpoint, payload).catch((error) =>
-      console.error("Error:", error)
-    );
-    const data = await response.json();
-
-    setAccessToken(data.access_token);
-    setIsAuthenticated(true);
+    try {
+      const tokenResult = await AuthSession.exchangeCodeAsync(
+        {
+          clientId,
+          code,
+          redirectUri,
+          extraParams: { code_verifier: request?.codeVerifier },
+        },
+        discovery
+      );
+      setAccessToken(tokenResult.accessToken);
+      setIsAuthenticated(true);
+    } catch (error) {
+      console.error("Spotify token exchange failed:", error);
+      Alert.alert("Spotify login failed", "Please try logging in again.");
+    }
   };
 
   useEffect(() => {
@@ -169,7 +185,7 @@ const App = () => {
 
     try {
       const response = await axios.get(
-        `https://maps.googleapis.com/maps/api/geocode/json?address=${destination}&key=${googleAPIkey}`
+        `https://maps.googleapis.com/maps/api/geocode/json?address=${encodeURIComponent(destination)}&key=${googleAPIkey}`
       );
 
       if (response.data.results.length > 0) {
@@ -204,38 +220,67 @@ const App = () => {
     }
   };
 
-  const fetchSongs = async (accessToken, travelTime) => {
-    try {
-      const response = await fetch(
-        `https://api.spotify.com/v1/recommendations?limit=100&seed_genres=${selectedGenres.join(
-          ","
-        )}`,
-        {
-          headers: {
-            Authorization: `Bearer ${accessToken}`,
-          },
-        }
-      );
-
-      if (!response.ok) {
-        throw new Error(`Spotify API error: ${response.status} ${response.statusText}`);
-      }
-
-      const data = await response.json();
-
-      let totalDuration = 0;
-      const songs = [];
-
-      for (const track of data.tracks) {
-        totalDuration += track.duration_ms;
-        songs.push(track);
-        if (totalDuration >= travelTime * 1000) break;
-      }
-
-      return songs;
-    } catch (error) {
-      console.error("Error fetching songs:", error);
+  const spotifyGet = async (path) => {
+    const res = await fetch(`https://api.spotify.com/v1${path}`, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    if (!res.ok) {
+      throw new Error(`Spotify API error on ${path}: ${res.status} ${res.statusText}`);
     }
+    return res.json();
+  };
+
+  // Builds a pool of candidate tracks: a few pages of genre search for each
+  // selected genre, plus the listener's top tracks so the mix feels like theirs.
+  const fetchSongs = async (travelTime) => {
+    const pool = new Map();
+    const add = (track) => {
+      if (track && track.uri && !track.is_local && !pool.has(track.uri)) {
+        pool.set(track.uri, track);
+      }
+    };
+
+    const targetMs = travelTime * 1000;
+    // Rough page budget: ~3.5 min per track, spread across genres, with slack.
+    const tracksNeeded = Math.ceil(targetMs / 210000) + 10;
+    const pagesPerGenre = Math.min(
+      10,
+      Math.max(2, Math.ceil(tracksNeeded / SPOTIFY_PAGE_SIZE / selectedGenres.length) + 1)
+    );
+
+    for (const genre of selectedGenres) {
+      for (let page = 0; page < pagesPerGenre; page++) {
+        const q = encodeURIComponent(`genre:"${genre}"`);
+        const offset = page * SPOTIFY_PAGE_SIZE;
+        try {
+          const data = await spotifyGet(
+            `/search?q=${q}&type=track&limit=${SPOTIFY_PAGE_SIZE}&offset=${offset}`
+          );
+          const items = data.tracks?.items ?? [];
+          items.forEach(add);
+          if (items.length < SPOTIFY_PAGE_SIZE) break;
+        } catch (error) {
+          console.warn(`Genre search failed for ${genre}:`, error);
+          break;
+        }
+      }
+    }
+
+    try {
+      const top = await spotifyGet(`/me/top/tracks?limit=50&time_range=medium_term`);
+      (top.items ?? []).forEach(add);
+    } catch (error) {
+      console.warn("Could not load top tracks:", error);
+    }
+
+    const songs = [];
+    let totalDuration = 0;
+    for (const track of shuffle([...pool.values()])) {
+      if (totalDuration >= targetMs) break;
+      songs.push(track);
+      totalDuration += track.duration_ms;
+    }
+    return songs;
   };
 
   const getDestinationAddress = async () => {
@@ -260,18 +305,34 @@ const App = () => {
 
   const createPlaylist = async () => {
     let travelTime;
-    if (enteredHours && enteredMinutes) {
-      travelTime = enteredHours * 3600 + enteredMinutes * 60;
+    const hours = parseInt(enteredHours, 10) || 0;
+    const minutes = parseInt(enteredMinutes, 10) || 0;
+    if (hours > 0 || minutes > 0) {
+      travelTime = hours * 3600 + minutes * 60;
     } else {
+      if (!currentPosition || !markerPosition) {
+        throw new Error("Set a destination (or enter a trip duration) first.");
+      }
       const origin = `${currentPosition.latitude},${currentPosition.longitude}`;
       const destination = `${markerPosition.latitude},${markerPosition.longitude}`;
 
       travelTime = await getTravelTime(origin, destination);
     }
 
-    const songs = await fetchSongs(accessToken, travelTime);
+    const songs = await fetchSongs(travelTime);
+    if (songs.length === 0) {
+      throw new Error("Spotify returned no tracks for those genres. Try different ones.");
+    }
 
-    const locationAddresses = await getDestinationAddress();
+    let description = "Playlist curated by Jukebox for your trip";
+    if (currentPosition && markerPosition) {
+      try {
+        const locationAddresses = await getDestinationAddress();
+        description = `Playlist curated for your trip from ${locationAddresses.currentPositionAddress} to ${locationAddresses.markerPositionAddress}`;
+      } catch (error) {
+        // Keep the generic description.
+      }
+    }
 
     const response = await fetch(`https://api.spotify.com/v1/me/playlists`, {
       method: "POST",
@@ -281,42 +342,35 @@ const App = () => {
       },
       body: JSON.stringify({
         name: "Travel Playlist",
-        description: `Playlist curated for your trip from ${locationAddresses.currentPositionAddress} to ${locationAddresses.markerPositionAddress}`,
+        description,
         public: true,
       }),
     });
 
+    if (!response.ok) {
+      throw new Error(`Could not create the playlist (Spotify ${response.status}).`);
+    }
     const playlist = await response.json();
 
-    await fetch(`https://api.spotify.com/v1/playlists/${playlist.id}/tracks`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        uris: songs.map((song) => song.uri),
-      }),
-    });
+    // The add-tracks endpoint accepts at most 100 URIs per request.
+    const uris = songs.map((song) => song.uri);
+    for (let i = 0; i < uris.length; i += 100) {
+      const addRes = await fetch(`https://api.spotify.com/v1/playlists/${playlist.id}/tracks`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ uris: uris.slice(i, i + 100) }),
+      });
+      if (!addRes.ok) {
+        throw new Error(`Could not add tracks to the playlist (Spotify ${addRes.status}).`);
+      }
+    }
 
-    Alert.alert("Playlist created successfully!");
+    const minutesTotal = Math.round(songs.reduce((t, s) => t + s.duration_ms, 0) / 60000);
+    Alert.alert("Playlist created!", `${songs.length} tracks, about ${minutesTotal} minutes.`);
   };
-
-  useEffect(() => {
-    const fetchGenres = async () => {
-      if (!accessToken) return;
-      const response = await fetch(
-        "https://api.spotify.com/v1/recommendations/available-genre-seeds",
-        {
-          headers: { Authorization: `Bearer ${accessToken}` },
-        }
-      );
-      const data = await response.json();
-      setGenres(data.genres);
-    };
-
-    fetchGenres();
-  }, [accessToken]);
 
   const handleGenreChange = (genre) => {
     if (selectedGenres.includes(genre)) {
@@ -326,10 +380,18 @@ const App = () => {
     }
   };
 
-  const handleSubmit = () => {
-    setSelectedGenres(selectedGenres);
-    createPlaylist();
-    closeGenreModal();
+  const handleSubmit = async () => {
+    if (isCreating) return;
+    setIsCreating(true);
+    try {
+      await createPlaylist();
+      closeGenreModal();
+    } catch (error) {
+      console.error("Playlist creation failed:", error);
+      Alert.alert("Couldn't create the playlist", error.message);
+    } finally {
+      setIsCreating(false);
+    }
   };
 
   const closeGenreModal = () => {
@@ -391,7 +453,7 @@ const App = () => {
       {isGenreModalOpen ? (
         <View style={styles.genreModal}>
           <Text style={styles.title}>Enter trip duration (OPTIONAL)</Text>
-          <Text style={styles.subtext}>Max duration for a new playlist is 6-7 hours</Text>
+          <Text style={styles.subtext}>Leave blank to use the drive time. Long trips work best with 2+ genres</Text>
           <TextInput
             style={styles.hoursInput}
             placeholder="hours"
@@ -410,7 +472,7 @@ const App = () => {
           />
           <Text style={styles.title}>Select Genres</Text>
           <ScrollView style={styles.scrollView}>
-            {genres.map((genre) => (
+            {GENRES.map((genre) => (
               <TouchableOpacity
                 key={genre}
                 style={styles.genreItem}
@@ -426,10 +488,10 @@ const App = () => {
             ))}
           </ScrollView>
           <TouchableOpacity
-            disabled={!selectedGenres || selectedGenres.length === 0}
+            disabled={isCreating || selectedGenres.length === 0}
             onPress={handleSubmit}
             style={styles.button}>
-            <Text>Create Playlist</Text>
+            <Text>{isCreating ? "Creating..." : "Create Playlist"}</Text>
           </TouchableOpacity>
           <TouchableOpacity onPress={closeGenreModal} style={styles.button}>
             <Text>Close</Text>
@@ -453,7 +515,7 @@ const App = () => {
           <Text>3. Select genres and click Create Playlist again.</Text>
           <Text>4. Your playlist will be created on Spotify.</Text>
           <TouchableOpacity onPress={closeHelpModal} style={styles.button}>
-            <Text onClick={closeHelpModal}>Close</Text>
+            <Text>Close</Text>
           </TouchableOpacity>
         </View>
       ) : null}
