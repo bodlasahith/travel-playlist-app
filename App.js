@@ -19,7 +19,11 @@ import { SPOTIFY_CLIENT_ID, GOOGLE_MAPS_API_KEY } from "./env";
 
 // PKCE flow: no client secret ships inside the app bundle.
 const clientId = SPOTIFY_CLIENT_ID;
-const redirectUri = "myapp://redirect";
+// myapp://redirect in a development/store build; in Expo Go this becomes
+// exp://<your-ip>:8081/--/redirect, which also has to be added to the
+// Spotify app's redirect URIs (it's logged at startup).
+const redirectUri = AuthSession.makeRedirectUri({ scheme: "myapp", path: "redirect" });
+console.log("Spotify redirect URI:", redirectUri);
 
 const googleAPIkey = GOOGLE_MAPS_API_KEY;
 

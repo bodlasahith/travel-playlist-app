@@ -35,7 +35,8 @@ Spotify account. Works for road trips, commutes, or a long walk.
 
 ## Quickstart
 
-Requirements: Node 18+, the Expo Go app or a simulator, a Spotify developer
+Requirements: Node 22.13+, the current Expo Go app (the project is on Expo
+SDK 58) or a simulator, a Spotify developer
 app, and a Google Maps Platform key with the Geocoding and Directions APIs
 enabled.
 
@@ -46,18 +47,18 @@ enabled.
    npm install
    ```
 2. In the [Spotify developer dashboard](https://developer.spotify.com/dashboard),
-   add the redirect URI `myapp://redirect` to your app. Spotify apps in
-   development mode only work for users you've added to the app's allowlist.
+   add the redirect URI `myapp://redirect` to your app. **In Expo Go** the
+   redirect is `exp://<your-computer's-LAN-IP>:8081/--/redirect` instead; the
+   exact value is printed in the Metro log as `Spotify redirect URI:` when the
+   app starts, so add that one too. Spotify apps in development mode only work
+   for users you've added to the app's allowlist.
 3. Create `env.js` in the project root (it's git-ignored):
    ```js
    export const SPOTIFY_CLIENT_ID = "your-spotify-client-id";
    export const GOOGLE_MAPS_API_KEY = "your-google-maps-key";
    ```
    No Spotify client secret is needed.
-4. Workaround for a `react-native-maps` + Expo marker bug: delete the line at
-   `node_modules/react-native-maps/lib/MapMarker.js:32` (see
-   [react-native-maps#4861](https://github.com/react-native-maps/react-native-maps/issues/4861#issuecomment-2160240154)).
-5. Start it:
+4. Start it:
    ```bash
    npm start
    ```
